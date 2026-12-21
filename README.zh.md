@@ -30,6 +30,28 @@ DEEPSEEK_API_KEY=… bun src/main.ts   # stdio 上的 ACP v2 服务器
 bun test                              # mock 适配器协议测试,不打真模型
 ```
 
+### HTTP 聊天接口
+
+HTTP 模式需显式启用，仅监听 `127.0.0.1`。启动前设置 bearer token 和正常的模型供应商凭据；`ALWITH_DSH_HTTP_PORT` 默认为 `8787`。
+
+```sh
+export DEEPSEEK_API_KEY=your_provider_key
+export ALWITH_DSH_HTTP_TOKEN=your_random_secret
+bun src/main.ts http
+```
+
+在另一个终端查询已配置的模型，并在请求中使用其 ID：
+
+```sh
+curl -H "Authorization: Bearer $ALWITH_DSH_HTTP_TOKEN" http://127.0.0.1:8787/v1/models
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer $ALWITH_DSH_HTTP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"YOUR_CONFIGURED_MODEL","messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+将 `YOUR_CONFIGURED_MODEL` 替换为 `/v1/models` 返回的 ID。请求只接受 `model`、`messages` 和可选的布尔值 `stream`；消息内容须为文本，角色支持 `system`、`developer`、`user` 和 `assistant`。每个请求创建绑定服务器工作区的新会话，历史消息展开为带角色标签的提示。暂不支持工具和其他 OpenAI 参数。流式响应通过 SSE 增量返回文本，不返回推理内容。交互式权限请求会被取消，需审批的操作无法继续。浏览器来源的请求会被拒绝。Bearer token 可访问 agent，请妥善保管。
+
 `session/resume` 语义:`replayFrom` 省略 = 只恢复上下文;`{ type: "start" }` = 整段对话重放为 `session/update` 帧。每个进程只挂一个持久化 provider,由 `ALWITH_DSH_PERSISTENCE` 选择:`dsh`(默认)把 dsh 自己的 JSONL 日志存在 `$ALWITH_DSH_SESSIONS_ROOT`(默认 `~/.dsh-agent/sessions`);`alwith` 把每个会话存成 ALwith 会话记录(`$ALWITH_DSH_PROJECTS_DIR/<项目键>/<sessionId>.jsonl`,明文 JSONL,兼容 Claude Code 消息,dsh 事件原样保留)。选 `alwith` 时 `session/resume` 也能接续 ALwith CLI 写的记录:消息、工具调用与结果重建成 dsh 事件,思考块不进模型上下文。两个 provider 都实现 dsh 0.2.2-rc.5 的句柄合同(每会话单写者、实时事件路由与批量落盘屏障、首次追加前修复撕裂尾部、词表 fail-closed),并通过上游持久化契约测试。
 
 `session/prompt` 在 Harness 将用户消息插入模型可见历史后立即返回 `messageId`，与实时 `user_message` 通知及保留的历史记录一致。回执不等待生成或轮末持久化检查点。排队消息若在插入前被取消，请求直接拒绝，不伪造回执。客户端用回执关联用户消息，并等待随后对应的 `idle` 事件判断完成。线上协议使用 ACP SDK 2.2.0 验证。

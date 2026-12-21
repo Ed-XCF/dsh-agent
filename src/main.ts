@@ -121,10 +121,22 @@ async function startServer(): Promise<void> {
       )
     }
   }
-  await ctx.plugin({
-    name: Bridge.name,
-    inject: [...Bridge.inject],
-    apply: (inner: typeof ctx) => Bridge.apply(inner, { provider, model, providerId, titleModel })
-  })
-  // stdin keeps the process alive; the bridge's quiesce handles connection close.
+  if (subcommand === "http") {
+    const token = process.env.ALWITH_DSH_HTTP_TOKEN
+    if (!token) throw new Error("ALWITH_DSH_HTTP_TOKEN is required")
+    const rawPort = process.env.ALWITH_DSH_HTTP_PORT ?? "8787"
+    if (!/^[0-9]+$/.test(rawPort) || Number(rawPort) < 1 || Number(rawPort) > 65535) {
+      throw new Error("ALWITH_DSH_HTTP_PORT must be a port between 1 and 65535")
+    }
+    const { createHttpChat } = await import("./http-acp.ts")
+    const { createHttpServer } = await import("./http.ts")
+    const chat = await createHttpChat(ctx, { provider, model, providerId, titleModel }, workspaceRoot)
+    createHttpServer({ token, model, chat, port: Number(rawPort) })
+  } else {
+    await ctx.plugin({
+      name: Bridge.name,
+      inject: [...Bridge.inject],
+      apply: (inner: typeof ctx) => Bridge.apply(inner, { provider, model, providerId, titleModel })
+    })
+  }
 }

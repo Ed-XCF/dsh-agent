@@ -30,6 +30,28 @@ DEEPSEEK_API_KEY=… bun src/main.ts   # ACP v2 server over stdio
 bun test                              # protocol tests with a mock adapter; no real model calls
 ```
 
+### HTTP chat endpoint
+
+HTTP is opt-in and listens only on `127.0.0.1`. Set a bearer token and the normal provider credentials before starting it; `ALWITH_DSH_HTTP_PORT` defaults to `8787`.
+
+```sh
+export DEEPSEEK_API_KEY=your_provider_key
+export ALWITH_DSH_HTTP_TOKEN=your_random_secret
+bun src/main.ts http
+```
+
+In another terminal, discover the configured model and use its ID in a completion request:
+
+```sh
+curl -H "Authorization: Bearer $ALWITH_DSH_HTTP_TOKEN" http://127.0.0.1:8787/v1/models
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer $ALWITH_DSH_HTTP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"YOUR_CONFIGURED_MODEL","messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+Replace `YOUR_CONFIGURED_MODEL` with the ID returned by `/v1/models`. Requests accept only `model`, `messages`, and optional boolean `stream`; messages contain text and a `system`, `developer`, `user`, or `assistant` role. History is flattened into a role-labelled prompt in a fresh workspace-pinned session for each request. Tools and other OpenAI parameters are unsupported. Streaming uses incremental SSE text deltas; reasoning is not returned. Interactive permission requests are cancelled, so operations requiring approval cannot proceed. Browser-origin requests are rejected. The bearer token grants access to the agent and should be kept secret.
+
 `session/resume` semantics: an omitted `replayFrom` means context-only restore; `{ type: "start" }` replays the whole conversation as `session/update` frames. Exactly one persistence provider is mounted per process, chosen by `ALWITH_DSH_PERSISTENCE`: `dsh` (default) keeps dsh's own JSONL logs under `$ALWITH_DSH_SESSIONS_ROOT` (default `~/.dsh-agent/sessions`); `alwith` stores each session as an ALwith session record (`$ALWITH_DSH_PROJECTS_DIR/<project key>/<sessionId>.jsonl`, plain JSONL compatible with Claude Code messages, with every dsh event kept verbatim). With `alwith`, `session/resume` also continues records the ALwith CLI wrote: their messages, tool calls and results are rebuilt into dsh events; thinking blocks never enter the model context. Both providers implement the dsh 0.2.2-rc.5 handle seam (single-writer ownership per session, live-event routing with a batched durability barrier, torn-tail repair before the first append, fail-closed vocabulary) and pass the upstream persistence contract suite.
 
 `session/prompt` returns the user message's `messageId` as soon as the Harness inserts it into model-visible history, identical to its live `user_message` update and retained history. This receipt does not wait for generation or its durability checkpoint. A queued message cancelled before insertion rejects the request instead of fabricating a receipt. Clients correlate the receipt with the user update and wait for the subsequent `idle` event to detect completion. The wire contract is validated with ACP SDK 2.2.0.
