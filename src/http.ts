@@ -6,8 +6,26 @@ export type ChatMessage = {
 export type ChatCallback = (
   messages: ChatMessage[],
   onText: (text: string) => void,
-  signal: AbortSignal
+  signal: AbortSignal,
+  session?: { requested: string | undefined; opened: (id: string) => void }
 ) => Promise<"stop" | "length">
+
+export class SessionError extends Error {
+  readonly code: "session_busy" | "session_resume_failed"
+
+  constructor(code: SessionError["code"]) {
+    super(code === "session_busy" ? "Session is busy" : "Cannot resume session in this workspace")
+    this.code = code
+  }
+}
+
+function chatFailure(cause: unknown) {
+  if (cause instanceof SessionError) {
+    return { status: cause.code === "session_busy" ? 409 : 422,
+      error: { message: cause.message, type: "invalid_request_error", param: "sessionId", code: cause.code } }
+  }
+  return { status: 500, error: { message: "Chat completion failed", type: "server_error", param: null, code: null } }
+}
 
 export interface HttpOptions {
   token: string
@@ -48,9 +66,12 @@ export function createHttpServer(options: HttpOptions) {
       }
       if (!input || typeof input !== "object" || Array.isArray(input)) return error(400, "Expected a JSON object")
       const body = input as Record<string, unknown>
-      const allowed = new Set(["model", "messages", "stream"])
+      const allowed = new Set(["model", "messages", "stream", "sessionId"])
       if (Object.keys(body).some(key => !allowed.has(key))) return error(400, "Unsupported request parameter")
-      if (body.model !== options.model) return error(400, "Unknown model")
+      const requested = body.sessionId
+      if (body.model !== options.model && !(requested !== undefined && body.model === undefined)) {
+        return error(400, "Unknown model")
+      }
       if (body.stream !== undefined && typeof body.stream !== "boolean") return error(400, "Invalid stream value")
       if (!Array.isArray(body.messages) || body.messages.length === 0 || !body.messages.every((item: unknown) => {
         if (!item || typeof item !== "object" || Array.isArray(item)) return false
@@ -58,6 +79,11 @@ export function createHttpServer(options: HttpOptions) {
         return Object.keys(message).every(key => key === "role" || key === "content") &&
           ["system", "developer", "user", "assistant"].includes(message.role as string) && typeof message.content === "string"
       })) return error(400, "Messages must contain text and supported roles")
+      if (requested !== undefined && (typeof requested !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(requested))) {
+        return error(400, "Invalid sessionId")
+      }
+      let sessionId: string | undefined
+      const session = { requested, opened: (value: string) => { sessionId = value } }
       const messages = body.messages as ChatMessage[]
       const id = `chatcmpl-${crypto.randomUUID()}`
       const created = Math.floor(Date.now() / 1000)
@@ -69,10 +95,11 @@ export function createHttpServer(options: HttpOptions) {
       if (!body.stream) {
         let content = ""
         try {
-          const finish = await options.chat(messages, text => { content += text }, abort.signal)
-          return Response.json({ id, object: "chat.completion", created, model: options.model, choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: finish }] })
-        } catch {
-          return error(500, "Chat completion failed", "server_error")
+          const finish = await options.chat(messages, text => { content += text }, abort.signal, session)
+          return Response.json({ id, sessionId, object: "chat.completion", created, model: options.model, choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: finish }] })
+        } catch (cause) {
+          const failure = chatFailure(cause)
+          return Response.json({ error: failure.error }, { status: failure.status })
         } finally {
           cleanup()
         }
@@ -88,11 +115,11 @@ export function createHttpServer(options: HttpOptions) {
           send(chunk({ role: "assistant" }, null))
           void (async () => {
             try {
-              const finish = await options.chat(messages, text => { if (text) send(chunk({ content: text }, null)) }, abort.signal)
-              send(chunk({}, finish))
+              const finish = await options.chat(messages, text => { if (text) send(chunk({ content: text }, null)) }, abort.signal, session)
+              send({ ...chunk({}, finish), sessionId })
               if (!closed && !abort.signal.aborted) controller.enqueue(encoder.encode("data: [DONE]\n\n"))
-            } catch {
-              send({ error: { message: "Chat completion failed", type: "server_error", param: null, code: null } })
+            } catch (cause) {
+              send({ error: chatFailure(cause).error })
             } finally {
               cleanup()
               if (!closed) {

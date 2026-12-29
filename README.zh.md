@@ -50,7 +50,30 @@ curl http://127.0.0.1:8787/v1/chat/completions \
   -d '{"model":"YOUR_CONFIGURED_MODEL","messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
 
-将 `YOUR_CONFIGURED_MODEL` 替换为 `/v1/models` 返回的 ID。请求只接受 `model`、`messages` 和可选的布尔值 `stream`；消息内容须为文本，角色支持 `system`、`developer`、`user` 和 `assistant`。每个请求创建绑定服务器工作区的新会话，历史消息展开为带角色标签的提示。暂不支持工具和其他 OpenAI 参数。流式响应通过 SSE 增量返回文本，不返回推理内容。交互式权限请求会被取消，需审批的操作无法继续。浏览器来源的请求会被拒绝。Bearer token 可访问 agent，请妥善保管。
+将 `YOUR_CONFIGURED_MODEL` 替换为 `/v1/models` 返回的 ID。请求接受 `model`、`messages`、可选布尔值 `stream` 和可选字符串 `sessionId`。每轮将文本消息按角色（`system`、`developer`、`user`、`assistant`）拼成一个提示。暂不支持工具和其他 OpenAI 参数。流式响应通过 SSE 增量返回文本，不返回推理内容。交互式权限请求会被取消，需审批的操作无法继续。浏览器来源的请求会被拒绝。Bearer token 可访问 agent，请妥善保管。
+
+#### Orbit 原生续聊
+
+省略 `sessionId` 时始终新建会话，可照旧传完整历史。保存成功 JSON 或 SSE 最后一个带 `finish_reason` 的块中的顶层 `sessionId`，每轮的 `id` 仅标识请求。续聊只需传 `sessionId` 和新增的 `messages`，若提供 `model` 则须与服务配置一致。重复提交的历史会再次进入模型上下文。以下依次为首轮请求、响应、续聊请求和 SSE 结尾，响应仅展示相关字段。
+
+```json
+{"model":"YOUR_CONFIGURED_MODEL","messages":[{"role":"user","content":"Remember blue"}]}
+```
+```json
+{"sessionId":"7f748cc4-79f7-4cb6-8718-6b97bbc918a7","choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}
+```
+```json
+{"sessionId":"7f748cc4-79f7-4cb6-8718-6b97bbc918a7","messages":[{"role":"user","content":"Which color?"}],"stream":true}
+```
+```text
+data: {"sessionId":"7f748cc4-79f7-4cb6-8718-6b97bbc918a7","choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+```
+
+成功响应或 SSE 成功终帧发出前已刷盘并关闭会话。按会话串行处理，收到成功 JSON 或 SSE 的 `[DONE]` 后，将 ID 与整个 `ALWITH_DSH_SESSIONS_ROOT`（默认 `~/.dsh-agent/sessions`，保留子目录及压缩文件）一起提交。恢复时使用相同的 `ALWITH_DSH_PERSISTENCE=dsh`、模型配置和相同绝对路径的工作区（`ALWITH_DSH_WORKSPACE_ROOT`，默认进程 cwd）。选用 `alwith` 时改为保存整个 `ALWITH_DSH_PROJECTS_DIR`。原生存储可修复未提交的残尾，建议对快照做校验和验证。失败或断连后恢复上次已提交快照再重试，接口不保证幂等。
+
+ID 须为 1–128 位 ASCII 字母、数字、下划线或短横线，否则返回 400。非流式同进程会话忙返回 409（`session_busy`），历史缺失、损坏、工作区不符等恢复失败返回 422（`session_resume_failed`），不会新建会话。生成或刷盘失败返回 500。SSE 开始后 HTTP 状态为 200，失败时发送 `data: {"error":{...}}`（查看 `error.code`），不发送 `[DONE]`。
 
 `session/resume` 语义:`replayFrom` 省略 = 只恢复上下文;`{ type: "start" }` = 整段对话重放为 `session/update` 帧。每个进程只挂一个持久化 provider,由 `ALWITH_DSH_PERSISTENCE` 选择:`dsh`(默认)把 dsh 自己的 JSONL 日志存在 `$ALWITH_DSH_SESSIONS_ROOT`(默认 `~/.dsh-agent/sessions`);`alwith` 把每个会话存成 ALwith 会话记录(`$ALWITH_DSH_PROJECTS_DIR/<项目键>/<sessionId>.jsonl`,明文 JSONL,兼容 Claude Code 消息,dsh 事件原样保留)。选 `alwith` 时 `session/resume` 也能接续 ALwith CLI 写的记录:消息、工具调用与结果重建成 dsh 事件,思考块不进模型上下文。两个 provider 都实现 dsh 0.2.2-rc.5 的句柄合同(每会话单写者、实时事件路由与批量落盘屏障、首次追加前修复撕裂尾部、词表 fail-closed),并通过上游持久化契约测试。
 

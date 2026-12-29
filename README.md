@@ -50,7 +50,30 @@ curl http://127.0.0.1:8787/v1/chat/completions \
   -d '{"model":"YOUR_CONFIGURED_MODEL","messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
 
-Replace `YOUR_CONFIGURED_MODEL` with the ID returned by `/v1/models`. Requests accept only `model`, `messages`, and optional boolean `stream`; messages contain text and a `system`, `developer`, `user`, or `assistant` role. History is flattened into a role-labelled prompt in a fresh workspace-pinned session for each request. Tools and other OpenAI parameters are unsupported. Streaming uses incremental SSE text deltas; reasoning is not returned. Interactive permission requests are cancelled, so operations requiring approval cannot proceed. Browser-origin requests are rejected. The bearer token grants access to the agent and should be kept secret.
+Replace `YOUR_CONFIGURED_MODEL` with the ID returned by `/v1/models`. Requests accept `model`, `messages`, optional boolean `stream` and optional string `sessionId`. Each turn flattens text messages into one prompt labelled by role (`system`, `developer`, `user` or `assistant`). Tools and other OpenAI parameters are unsupported. Streaming uses incremental SSE text deltas; reasoning is not returned. Interactive permission requests are cancelled, so operations requiring approval cannot proceed. Browser-origin requests are rejected. The bearer token grants access to the agent and should be kept secret.
+
+#### Native continuation for Orbit
+
+Omit `sessionId` to always start fresh, including when sending full history. Store the top-level `sessionId` from the successful JSON response or final SSE chunk with a finish reason. The completion `id` identifies only one request. On resume, only `sessionId` and new `messages` are required. If supplied, `model` must match the configured ID. Resending history duplicates it in model context. First request, response, follow-up and SSE ending (responses abbreviated) follow.
+
+```json
+{"model":"YOUR_CONFIGURED_MODEL","messages":[{"role":"user","content":"Remember blue"}]}
+```
+```json
+{"sessionId":"7f748cc4-79f7-4cb6-8718-6b97bbc918a7","choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}
+```
+```json
+{"sessionId":"7f748cc4-79f7-4cb6-8718-6b97bbc918a7","messages":[{"role":"user","content":"Which color?"}],"stream":true}
+```
+```text
+data: {"sessionId":"7f748cc4-79f7-4cb6-8718-6b97bbc918a7","choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+```
+
+The server flushes and closes the session before returning success or emitting the successful terminal chunk. Serialize turns per session. After successful JSON or SSE `[DONE]`, commit the ID with the entire `ALWITH_DSH_SESSIONS_ROOT` (default `~/.dsh-agent/sessions`, preserving subdirectories and compressed files). Restore with the same `ALWITH_DSH_PERSISTENCE=dsh`, model settings and workspace at the same absolute path (`ALWITH_DSH_WORKSPACE_ROOT`, default process cwd). For `alwith`, save the entire `ALWITH_DSH_PROJECTS_DIR` instead. Native storage can repair an uncommitted torn tail, so verify snapshot checksums. After failure or disconnect restore the last committed snapshot before retrying. Requests are not idempotent.
+
+IDs must contain 1–128 ASCII letters, digits, underscores or hyphens (400 otherwise). JSON returns 409 for same-process overlap (`session_busy`), 422 for resume failure including missing or corrupt history or workspace mismatch (`session_resume_failed`, no fallback), and 500 for generation or flush failures. Once SSE starts, HTTP status is 200 and failures emit `data: {"error":{...}}` (inspect `error.code`) without `[DONE]`.
 
 `session/resume` semantics: an omitted `replayFrom` means context-only restore; `{ type: "start" }` replays the whole conversation as `session/update` frames. Exactly one persistence provider is mounted per process, chosen by `ALWITH_DSH_PERSISTENCE`: `dsh` (default) keeps dsh's own JSONL logs under `$ALWITH_DSH_SESSIONS_ROOT` (default `~/.dsh-agent/sessions`); `alwith` stores each session as an ALwith session record (`$ALWITH_DSH_PROJECTS_DIR/<project key>/<sessionId>.jsonl`, plain JSONL compatible with Claude Code messages, with every dsh event kept verbatim). With `alwith`, `session/resume` also continues records the ALwith CLI wrote: their messages, tool calls and results are rebuilt into dsh events; thinking blocks never enter the model context. Both providers implement the dsh 0.2.2-rc.5 handle seam (single-writer ownership per session, live-event routing with a batched durability barrier, torn-tail repair before the first append, fail-closed vocabulary) and pass the upstream persistence contract suite.
 

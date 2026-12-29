@@ -7,7 +7,7 @@ import {
 import type { Context } from "@deepseek-ai/cordis"
 
 import * as Bridge from "./bridge.ts"
-import type { ChatCallback, ChatMessage } from "./http.ts"
+import { SessionError, type ChatCallback, type ChatMessage } from "./http.ts"
 
 type Update = UpdateSessionNotification["update"] & { state?: string; stopReason?: string }
 type Listener = (update: Update) => void
@@ -23,6 +23,7 @@ export async function createHttpChat(
   const clientToAgent = new TransformStream<Uint8Array, Uint8Array>()
   const agentStream: Stream = ndJsonStream(agentToClient.writable, clientToAgent.readable)
   const clientStream: Stream = ndJsonStream(clientToAgent.writable, agentToClient.readable)
+  const active = new Set<string>()
   const listeners = new Map<string, Listener>()
 
   await ctx.plugin({
@@ -45,11 +46,34 @@ export async function createHttpChat(
   })
 
   const close = async (sessionId: string) => {
-    await connection.agent.request("session/close", { sessionId })
-    observe?.("closed", sessionId)
+    try {
+      await connection.agent.request("session/close", { sessionId })
+      observe?.("closed", sessionId)
+    } finally {
+      active.delete(sessionId)
+    }
   }
 
-  return async (messages: ChatMessage[], onText, signal) => {
+  // Reserve before awaiting ACP so two resumes cannot share a listener or close each other's agent.
+  const open = async (requested?: string) => {
+    if (requested === undefined) {
+      const { sessionId } = await connection.agent.request("session/new", { cwd: workspaceRoot })
+      active.add(sessionId)
+      observe?.("created", sessionId)
+      return sessionId
+    }
+    if (active.has(requested)) throw new SessionError("session_busy")
+    active.add(requested)
+    try {
+      await connection.agent.request("session/resume", { sessionId: requested, cwd: workspaceRoot })
+      return requested
+    } catch {
+      active.delete(requested)
+      throw new SessionError("session_resume_failed")
+    }
+  }
+
+  return async (messages: ChatMessage[], onText, signal, session) => {
     if (signal.aborted) throw new Error("Request aborted")
     let sessionId: string | undefined
     let resolveAbort: () => void = () => {}
@@ -61,18 +85,15 @@ export async function createHttpChat(
       resolveAbort()
     }
     signal.addEventListener("abort", cancel, { once: true })
-    const creation = connection.agent.request("session/new", { cwd: workspaceRoot }).then(session => {
-      observe?.("created", session.sessionId)
-      return session
-    })
+    const creation = open(session?.requested)
     try {
       if (signal.aborted) cancel()
       try {
-        const session = await Promise.race([creation, aborted])
-        sessionId = session.sessionId
+        sessionId = await Promise.race([creation, aborted])
+        session?.opened(sessionId)
       } catch (err) {
         if (signal.aborted) {
-          void creation.then(session => close(session.sessionId)).catch(() => {})
+          void creation.then(close).catch(() => {})
         }
         throw err
       }

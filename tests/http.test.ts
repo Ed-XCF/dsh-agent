@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { Context } from "@deepseek-ai/cordis"
-import AgentLoop from "@deepseek-ai/dsh-agent-loop"
-import { mountAgentLoopTestDependencies } from "@deepseek-ai/dsh-agent-loop-testkit"
-import { createHttpChat } from "../src/http-acp.ts"
+import { mkdtempSync, renameSync, rmSync, readdirSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { bridge } from "./http-harness.ts"
 import { createHttpServer, type ChatCallback } from "../src/http.ts"
 import { MockAdapter, textResponse, untilFrame } from "./harness.ts"
 
@@ -13,18 +13,6 @@ function start(chat: ChatCallback) {
   const request = (path: string, init: RequestInit = {}) => fetch(`http://127.0.0.1:${server.port}${path}`, init)
   const post = (body: unknown) => request("/v1/chat/completions", { method: "POST", headers: { authorization: "Bearer secret", "content-type": "application/json" }, body: JSON.stringify(body) })
   return { server, request, post }
-}
-
-async function bridge(adapter: MockAdapter) {
-  const ctx = new Context()
-  await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: "" } })
-  await ctx.plugin(AgentLoop, { agents: [] })
-  ctx.llm.registerAdapter(["mock"], adapter)
-  const events: { event: string; sessionId: string }[] = []
-  const chat = await createHttpChat(ctx, { provider: "mock", model: "mock" }, process.cwd(), (event, sessionId) => { events.push({ event, sessionId }) })
-  const server = createHttpServer({ token: "secret", model: "mock", chat, port: 0 })
-  const send = (text: string, signal?: AbortSignal, stream = false) => fetch(`http://127.0.0.1:${server.port}/v1/chat/completions`, { method: "POST", headers: { authorization: "Bearer secret", "content-type": "application/json" }, body: JSON.stringify({ model: "mock", messages: [{ role: "user", content: text }], stream }), signal })
-  return { ctx, chat, events, server, send, dispose: async () => { server.stop(true); await ctx.fiber.dispose() } }
 }
 
 describe("HTTP chat", () => {
@@ -203,4 +191,72 @@ describe("HTTP chat", () => {
       await untilFrame(() => h.ctx.agents.list().length === 0)
     } finally { await h.dispose() }
   })
+})
+
+test("HTTP resumes native history once after process exit and rejects unavailable sessions", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "http-resume-"))
+  const root = join(dir, "restored")
+  try {
+    const child = Bun.spawnSync([process.execPath, join(import.meta.dir, "http-first-turn.ts"), join(dir, "original")])
+    expect(child.exitCode, child.stderr.toString()).toBe(0)
+    const { sessionId } = JSON.parse(child.stdout.toString())
+    expect(sessionId).toBeString()
+    renameSync(join(dir, "original"), root)
+    const adapter = new MockAdapter([textResponse("answer-two")])
+    const h = await bridge(adapter, root)
+    try {
+      const original = adapter.stream.bind(adapter)
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      let started = false
+      adapter.stream = options => ({ async *[Symbol.asyncIterator]() {
+        started = true
+        await gate
+        yield* original(options)
+      } })
+      const response = await h.send("question-two", undefined, true, sessionId)
+      try {
+        await untilFrame(() => started)
+        expect((await h.send("overlap", undefined, false, sessionId)).status).toBe(409)
+      } finally { release() }
+      const stream = await response.text()
+      expect(stream).toContain('"sessionId":"' + sessionId + '"')
+      expect(stream).toEndWith("data: [DONE]\n\n")
+      expect(stream).not.toContain("answer-one")
+      for (const token of ["question-one", "answer-one", "question-two"]) {
+        expect(JSON.stringify(adapter.requests[0]).split(token)).toHaveLength(2)
+      }
+      expect((await h.send("bad", undefined, false, "../bad")).status).toBe(400)
+      expect((await h.send("missing", undefined, false, crypto.randomUUID())).status).toBe(422)
+      const file = readdirSync(root, { recursive: true, encoding: "utf8" }).find(name => name.includes(sessionId) && name.includes(".jsonl"))!
+      writeFileSync(join(root, file), "broken\n")
+      const failed = await (await h.send("broken", undefined, true, sessionId)).text()
+      expect(failed).toContain("session_resume_failed")
+      expect(failed).not.toContain("[DONE]")
+      expect(adapter.requests).toHaveLength(1)
+    } finally { await h.dispose() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("resume accepts only sessionId and new messages while enforcing explicit model selection", async () => {
+  const root = mkdtempSync(join(tmpdir(), "http-sse-"))
+  const adapter = new MockAdapter([textResponse("first"), textResponse("second")])
+  const h = await bridge(adapter, root)
+  try {
+    const stream = await (await h.send("start", undefined, true)).text()
+    const terminal = stream.split("\n\n").at(-3)!
+    const { sessionId } = JSON.parse(terminal.slice(6))
+    expect(sessionId).toBeString()
+    const post = (body: unknown) => fetch(new URL("/v1/chat/completions", h.server.url), {
+      method: "POST", headers: { authorization: "Bearer secret" }, body: JSON.stringify(body)
+    })
+    expect((await post({ messages })).status).toBe(400)
+    expect((await post({ sessionId, messages, model: "other" })).status).toBe(400)
+    const response = await post({ sessionId, messages })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ sessionId, model: "mock", choices: [{ message: { content: "second" } }] })
+  } finally {
+    await h.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
 })
